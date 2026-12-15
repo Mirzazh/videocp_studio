@@ -47,8 +47,8 @@ YTDLP_DOWNLOAD_TIMEOUT_SECS = 300
 YOUTUBE_LOW_FORMAT_FALLBACK_ARGS = "youtube:player_client=web_safari"
 YOUTUBE_DOWNLOAD_RETRY_ARGS = (
     "youtube:player_client=web_safari",
+    "",
     "youtube:player_client=mweb;fetch_pot=always",
-    "youtube:player_client=tv",
 )
 
 
@@ -200,15 +200,21 @@ def _raise_if_duration_exceeds_limit(extraction: ExtractionResult, max_duration_
 
 
 def _is_ytdlp_setup_error(error: str) -> bool:
+    normalized = str(error or "").lower().replace("’", "'")
+    return any(marker in normalized for marker in (
+        "not a bot",
+        "cookies are no longer valid",
+        "does not look like a netscape format cookies file",
+    ))
+
+
+def _is_youtube_format_error(error: object) -> bool:
     normalized = str(error or "").lower()
-    return (
-        "youtube 已返回视频标题" in str(error or "")
-        or "youtube 需要 cookie" in str(error or "").lower()
-        or "sign in to confirm" in normalized
-        or "requested format is not available" in normalized
-        or "no video formats" in normalized
-        or "only images are available" in normalized
-    )
+    return any(marker in normalized for marker in (
+        "requested format is not available",
+        "no video formats",
+        "only images are available",
+    ))
 
 
 def _is_timeout_error(error: object) -> bool:
@@ -217,22 +223,25 @@ def _is_timeout_error(error: object) -> bool:
 
 
 def _youtube_error_message(exc: object) -> str:
-    normalized = str(exc or "").lower()
+    if "youtube 下载队列等待超时" in str(exc or ""):
+        return str(exc)
     if _is_timeout_error(exc):
         return (
             "YouTube 下载超时：网络较慢、视频较大或 YouTube 响应太慢。"
             "App 已把下载超时提升到 5 分钟；如果仍失败，请稍后重试、换网络，或确认 Cookie 没有过期。"
             f" 原始错误: {exc}"
         )
-    if "http error 403" in normalized or "forbidden" in normalized:
+    if _is_youtube_forbidden_error(exc):
         return (
             "YouTube 临时拒绝了视频流下载：这通常是并发下载过多、视频链接令牌过期或 Cookie/PO Token 短暂失效。"
             "App 已自动重试；如果仍失败，请减少同时重新下载数量，稍后重试，或重新粘贴 Cookie。"
             f" 原始错误: {exc}"
         )
-    if "youtube 下载队列等待超时" in str(exc or ""):
-        return str(exc)
-    return f"{YOUTUBE_COOKIE_HELP} 原始错误: {exc}"
+    if _is_ytdlp_setup_error(str(exc)):
+        return f"{YOUTUBE_COOKIE_HELP} 原始错误: {exc}"
+    if _is_youtube_format_error(exc):
+        return f"YouTube 未返回当前视频的可下载格式。 原始错误: {exc}"
+    return f"YouTube 下载失败。 原始错误: {exc}"
 
 
 def _is_youtube_forbidden_error(error: object) -> bool:
@@ -260,7 +269,7 @@ def _youtube_download_extractor_candidates(primary: str) -> list[str]:
     candidates: list[str] = []
     for value in [primary, *YOUTUBE_DOWNLOAD_RETRY_ARGS]:
         cleaned = str(value or "").strip()
-        if cleaned and cleaned not in seen:
+        if cleaned not in seen:
             seen.add(cleaned)
             candidates.append(cleaned)
     return candidates
@@ -454,7 +463,7 @@ def _expand_profile_inputs(
                     )
                 except DownloadError as exc:
                     if "youtube" in profile_input.canonical_url.lower():
-                        raise DownloadError(f"{YOUTUBE_COOKIE_HELP} 原始错误: {exc}") from exc
+                        raise DownloadError(_youtube_error_message(exc)) from exc
                     if "space.bilibili.com" in profile_input.canonical_url.lower():
                         log_warn("profile.expand.ytdlp_fallback_browser", site="bilibili", error=str(exc))
                         if profile_order == "popular":
@@ -636,11 +645,6 @@ def _download_ytdlp_input(
                     max_resolution=meta.max_resolution,
                     player_client="web_safari",
                 )
-    if meta.site == "youtube" and meta.formats_count == 0:
-        raise DownloadError(
-            f"{YOUTUBE_COOKIE_HELP} yt-dlp 已识别视频标题，但没有返回可下载的视频格式。"
-        )
-
     # Build extraction result for consistent output
     site = meta.site or sanitize_filename(parsed.canonical_url.split("/")[2])
     metadata = VideoMetadata(
@@ -716,13 +720,14 @@ def _download_ytdlp_input(
             break
         except DownloadError as exc:
             download_attempt_errors.append(str(exc))
-            if not is_youtube_url or not _is_youtube_forbidden_error(exc) or attempt_index == len(extractor_candidates):
+            can_retry = _is_youtube_forbidden_error(exc) or _is_youtube_format_error(exc)
+            if not is_youtube_url or not can_retry or attempt_index == len(extractor_candidates):
                 if is_youtube_url:
                     raise DownloadError(_youtube_error_message(exc)) from exc
                 raise
             _cleanup_ytdlp_partial_files(download_path)
             log_warn(
-                "ytdlp.download.forbidden_retry",
+                "ytdlp.download.client_retry",
                 attempt=attempt_index,
                 next_extractor_args=extractor_candidates[attempt_index],
                 error=str(exc),
@@ -841,8 +846,9 @@ def _run_download_jobs(
                     parsed_input=parsed,
                     extraction=None,
                     artifact=None,
-                    error="已跳过：前面的 YouTube 下载验证或格式检查失败，请先粘贴有效 Cookie 后重试。",
+                    error="已跳过：YouTube 要求验证登录，请更新 Cookie 后重试。",
                 )
+                log_warn("job.download.skipped_auth", job=index + 1, site="youtube")
                 return
             gate.wait()
             log_info(

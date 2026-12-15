@@ -44,7 +44,7 @@ CHINESE_TEXT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 TITLE_EXCLUSION_SEPARATOR_RE = re.compile(r"[\r\n,，;；]+")
 EMPTY_TITLE_WRAPPER_RE = re.compile(r"【\s*】|\[\s*\]|\(\s*\)|（\s*）|《\s*》|〈\s*〉|「\s*」|『\s*』")
 TITLE_EDGE_SEPARATOR_CHARS = " \t\r\n-–—_|｜:：·•,，;；/\\"
-DEFAULT_YOUTUBE_EXTRACTOR_ARGS = "youtube:player_client=mweb;fetch_pot=always"
+LEGACY_YOUTUBE_EXTRACTOR_ARGS = "youtube:player_client=mweb;fetch_pot=always"
 GOOGLE_TRANSLATE_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
 EDGE_TRANSLATE_AUTH_ENDPOINT = "https://edge.microsoft.com/translate/auth"
 EDGE_TRANSLATE_ENDPOINT = "https://api-edge.cognitive.microsofttranslator.com/translate"
@@ -119,9 +119,9 @@ def _resolve_optional_path(value: Any, base_dir: Path) -> Path | None:
     return resolve_config_path(raw, base_dir)
 
 
-def _default_ytdlp_extractor_args(value: str) -> str:
+def _app_ytdlp_extractor_args(value: str) -> str:
     current = str(value or "").strip()
-    return current or DEFAULT_YOUTUBE_EXTRACTOR_ARGS
+    return "" if current == LEGACY_YOUTUBE_EXTRACTOR_ARGS else current
 
 
 def _workflow_app_config(base_dir: Path, download_dir: Path) -> AppConfig:
@@ -152,7 +152,7 @@ def run_download_from_app_config(app_config_path: Path, *, force_redownload: boo
     count = max(1, int(download_raw.get("count") or 1))
     order = str(download_raw.get("order") or "latest").strip().lower()
     youtube_auto_token = _as_bool(download_raw.get("youtube_auto_token"), False)
-    ytdlp_extractor_args = _default_ytdlp_extractor_args(str(download_raw.get("ytdlp_extractor_args") or ""))
+    ytdlp_extractor_args = _app_ytdlp_extractor_args(str(download_raw.get("ytdlp_extractor_args") or ""))
     ytdlp_cookies_file = _write_youtube_cookie_text(str(download_raw.get("youtube_cookies_text") or ""))
     if ytdlp_cookies_file is None:
         ytdlp_cookies_file = _resolve_optional_path(download_raw.get("youtube_cookies_path"), base_dir)
@@ -261,7 +261,7 @@ def parse_profile_from_app_config(app_config_path: Path, profile_url: str) -> di
     url = str(profile_url or "").strip()
     if not url:
         return ProfileParseResult(ok=False, url="", error="请先填写主页 URL").to_dict()
-    ytdlp_extractor_args = _default_ytdlp_extractor_args(str(download_raw.get("ytdlp_extractor_args") or ""))
+    ytdlp_extractor_args = _app_ytdlp_extractor_args(str(download_raw.get("ytdlp_extractor_args") or ""))
     ytdlp_cookies_file = _write_youtube_cookie_text(str(download_raw.get("youtube_cookies_text") or ""))
     if ytdlp_cookies_file is None:
         ytdlp_cookies_file = _resolve_optional_path(download_raw.get("youtube_cookies_path"), base_dir)
@@ -440,7 +440,7 @@ def _translate_with_google(text: str, timeout_secs: int) -> str:
 
 def _translate_title_to_simplified_chinese(title: str, timeout_secs: int = 12) -> str:
     text = str(title or "").strip()
-    if not text:
+    if not text or CHINESE_TEXT_RE.search(text):
         return text
     errors: list[str] = []
     translated = ""
@@ -566,38 +566,17 @@ def run_publish_from_app_config(app_config_path: Path) -> list[dict[str, Any]]:
         raw_title = str(sidecar.get("title") or sidecar.get("desc") or video_path.stem)
         preferred_title = _preferred_sidecar_title(sidecar, video_path.stem)
         clean_title = _clean_title(preferred_title, strip_tags_mentions, title_exclusions)
-        if translate_title_zh_cn:
+        if translate_title_zh_cn and not CHINESE_TEXT_RE.search(clean_title):
             try:
                 clean_title = _translate_title_to_simplified_chinese(clean_title)
                 clean_title = _remove_title_exclusions(clean_title, title_exclusions)
             except RuntimeError as exc:
-                error = str(exc)
-                add_entry(
-                    history,
-                    SyncHistoryEntry(
-                        task_name=task_name,
-                        content_id=content_id,
-                        site=str(sidecar.get("site", "")),
-                        author=str(sidecar.get("author", "")),
-                        desc=str(sidecar.get("desc", "")) or clean_title,
-                        output_path=str(video_path),
-                        status="failed",
-                        error=error,
-                        account_id=account_id,
-                        account_name=account_name,
-                    ),
+                log_warn(
+                    "publish.title_translation_fallback",
+                    content_id=content_id,
+                    error=str(exc),
+                    message="标题翻译不可用，已保留原标题继续发布",
                 )
-                payload.append(
-                    WorkflowResult(
-                        ok=False,
-                        action="failed",
-                        path=str(video_path),
-                        content_id=content_id,
-                        title=clean_title,
-                        error=error,
-                    ).to_dict()
-                )
-                continue
         values = {
             "title": clean_title,
             "raw_title": raw_title,

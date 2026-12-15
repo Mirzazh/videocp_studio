@@ -16,7 +16,7 @@ APP="$STAGING/$APP_NAME.app"
 RUNTIME="$APP/Contents/Resources/runtime"
 PYTHON_SOURCE="$(dirname "$(dirname "$(readlink "$ROOT/.venv/bin/python3")")")"
 SITE_PACKAGES="$ROOT/.venv/lib/python3.12/site-packages"
-ZIP="$RELEASE_ROOT/Videocp-Studio-1.1.7-macOS-arm64.zip"
+ZIP="$RELEASE_ROOT/Videocp-Studio-1.1.8-macOS-arm64.zip"
 CLI_SOURCE="$(command -v tencent-channel-cli || true)"
 
 if [[ -z "$CLI_SOURCE" || ! -f "$CLI_SOURCE" ]]; then
@@ -94,6 +94,7 @@ import qrcode
 import requests
 import yaml
 import yt_dlp
+import yt_dlp_ejs
 from videocp.cli import main
 from videocp.publisher import _find_ffmpeg, _find_tencent_channel_cli
 

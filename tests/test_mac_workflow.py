@@ -70,6 +70,7 @@ def test_download_from_app_config_writes_cookie_text_and_uses_youtube_defaults(t
                     "output_dir": str(tmp_path / "downloads"),
                     "quality": "720",
                     "youtube_cookies_text": ".youtube.com\tTRUE\t/\tTRUE\t0\tYSC\tdemo",
+                    "ytdlp_extractor_args": "youtube:player_client=mweb;fetch_pot=always",
                 }
             }
         ),
@@ -81,11 +82,12 @@ def test_download_from_app_config_writes_cookie_text_and_uses_youtube_defaults(t
         captured["options"] = options
         return []
 
+    monkeypatch.setattr("videocp.mac_workflow._app_support_dir", lambda: tmp_path)
     monkeypatch.setattr("videocp.mac_workflow.download_jobs", fake_download_jobs)
 
     assert run_download_from_app_config(config_path) == []
     options = captured["options"]
-    assert options.ytdlp_extractor_args == "youtube:player_client=mweb;fetch_pot=always"
+    assert options.ytdlp_extractor_args == ""
     assert options.ytdlp_remote_components is True
     assert options.quality == "720"
     assert options.ytdlp_cookies_file is not None
@@ -786,7 +788,7 @@ def test_publish_prefers_existing_chinese_title_without_translation(tmp_path: Pa
     assert captured["content"] == "已有中文标题"
 
 
-def test_publish_translation_failure_keeps_video_and_records_failure(tmp_path: Path, monkeypatch):
+def test_publish_translation_failure_uses_original_title_and_continues(tmp_path: Path, monkeypatch):
     video = tmp_path / "downloads" / "demo.mp4"
     video.parent.mkdir()
     video.write_bytes(b"video")
@@ -813,17 +815,65 @@ def test_publish_translation_failure_keeps_video_and_records_failure(tmp_path: P
         "videocp.mac_workflow._translate_title_to_simplified_chinese",
         lambda title: (_ for _ in ()).throw(RuntimeError("标题翻译失败：网络不可用")),
     )
-    called = []
-    monkeypatch.setattr("videocp.mac_workflow.publish_to_channel", lambda **kwargs: called.append(kwargs))
+    called = {}
+    monkeypatch.setattr(
+        "videocp.mac_workflow.publish_to_channel",
+        lambda **kwargs: called.update(kwargs) or PublishResult(
+            success=True,
+            feed_id="feed-original-title",
+            share_url="https://pd.qq.com/original-title",
+        ),
+    )
 
     result = run_publish_from_app_config(config_path)
 
-    assert result[0]["ok"] is False
-    assert "标题翻译失败" in result[0]["error"]
-    assert video.exists()
-    assert called == []
+    assert result[0]["ok"] is True
+    assert called["title"] == "Rescue successful"
     history = json.loads(history_path.read_text(encoding="utf-8"))
-    assert history["entries"][0]["status"] == "failed"
+    assert history["entries"][0]["status"] == "ok"
+
+
+def test_publish_skips_translation_for_existing_chinese_title(tmp_path: Path, monkeypatch):
+    video = tmp_path / "downloads" / "demo.mp4"
+    video.parent.mkdir()
+    video.write_bytes(b"video")
+    video.with_suffix(".json").write_text(
+        json.dumps({"content_id": "already-chinese", "title": "这个容器在美国引发很大争议"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "mac-app.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "publish": {
+                    "input_dir": str(video.parent),
+                    "history_file": str(tmp_path / "history.json"),
+                    "translate_title_zh_cn": True,
+                    "delete_after_publish": False,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "videocp.mac_workflow._translate_title_to_simplified_chinese",
+        lambda title: (_ for _ in ()).throw(AssertionError("Chinese title should not call translation")),
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "videocp.mac_workflow.publish_to_channel",
+        lambda **kwargs: captured.update(kwargs) or PublishResult(
+            success=True,
+            feed_id="feed-chinese-title",
+            share_url="https://pd.qq.com/chinese-title",
+        ),
+    )
+
+    result = run_publish_from_app_config(config_path)
+
+    assert result[0]["ok"] is True
+    assert captured["title"] == "这个容器在美国引发很大争议"
 
 
 def test_publish_channel_scope_requires_channel_ids(tmp_path: Path):

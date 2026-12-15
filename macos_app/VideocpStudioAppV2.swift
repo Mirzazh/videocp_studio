@@ -4,7 +4,7 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
-private let appVersion = "1.1.7"
+private let appVersion = "1.1.8"
 private let appReleaseAPIURL = URL(string: "https://api.github.com/repos/Mirzazh/videocp_studio/releases/latest")!
 private let appReleasePageURL = URL(string: "https://github.com/Mirzazh/videocp_studio/releases/latest")!
 
@@ -94,7 +94,7 @@ struct DownloadSettings: Codable {
     var youtube_auto_token: Bool = false
     var youtube_cookies_text: String = ""
     var youtube_cookies_path: String = ""
-    var ytdlp_extractor_args: String = "youtube:player_client=mweb;fetch_pot=always"
+    var ytdlp_extractor_args: String = ""
     var ytdlp_remote_components: Bool = true
 
     enum CodingKeys: String, CodingKey {
@@ -2491,6 +2491,14 @@ final class AppModel: ObservableObject {
 
     private func friendlyFailure(from output: String) -> String {
         let lines = output.split(separator: "\n").map(String.init)
+        for line in lines {
+            let field = line.trimmingCharacters(in: .whitespaces)
+            guard field.hasPrefix("\"error\":"),
+                  let data = ("{" + field + "}").data(using: .utf8),
+                  let result = try? JSONDecoder().decode([String: String].self, from: data),
+                  let error = result["error"], !error.isEmpty, !error.hasPrefix("已跳过") else { continue }
+            return String(error.prefix(260))
+        }
         if let error = lines.last(where: { $0.localizedCaseInsensitiveContains("error") || $0.contains("失败") }) {
             return String(error.prefix(260))
         }
@@ -3013,11 +3021,11 @@ final class AppModel: ObservableObject {
                 progress.skippedDuplicates += 1
                 progress.status = "检查去重"
             }
-            if line.contains("job.download.complete") || line.contains("job.download.reuse") || line.contains("job.extract.failed") || line.contains("job.download.failed"),
+            if line.contains("job.download.complete") || line.contains("job.download.reuse") || line.contains("job.extract.failed") || line.contains("job.download.failed") || line.contains("job.download.skipped_auth"),
                let job = integerField("job", in: line) {
                 completedJobs.insert(job)
                 progress.completed = completedJobs.count
-                progress.status = line.contains("failed") ? "部分失败" : "下载中"
+                progress.status = line.contains("skipped_auth") ? "需要验证登录" : (line.contains("failed") ? "部分失败" : "下载中")
             }
         }
         completedDownloadJobsByProfile[profileID] = completedJobs

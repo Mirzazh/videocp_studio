@@ -256,7 +256,11 @@ def test_app_retries_low_quality_youtube_metadata_with_web_safari(tmp_path: Path
     assert captured["extractor_args"] == "youtube:player_client=web_safari"
 
 
-def test_app_retries_youtube_403_download_with_alternate_client(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("first_error", [
+    "HTTP Error 403: Forbidden",
+    "Requested format is not available",
+])
+def test_app_retries_youtube_download_with_alternate_client(tmp_path: Path, monkeypatch, first_error):
     parsed = ParsedInput(
         raw_input="https://www.youtube.com/watch?v=abc",
         extracted_url="https://www.youtube.com/watch?v=abc",
@@ -283,7 +287,7 @@ def test_app_retries_youtube_403_download_with_alternate_client(tmp_path: Path, 
         if len(attempts) == 1:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.with_suffix(".part").write_bytes(b"partial")
-            raise DownloadError("yt-dlp download failed: ERROR: unable to download video data: HTTP Error 403: Forbidden")
+            raise DownloadError(f"yt-dlp download failed: {first_error}")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"video")
 
@@ -303,6 +307,34 @@ def test_app_retries_youtube_403_download_with_alternate_client(tmp_path: Path, 
         "youtube:player_client=web_safari",
     ]
     assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize(("error", "skips_remaining"), [
+    ("Requested format is not available", False),
+    ("Sign in to confirm you’re not a bot", True),
+])
+def test_youtube_batch_only_stops_for_authentication(tmp_path: Path, monkeypatch, error, skips_remaining):
+    urls = [f"https://www.youtube.com/shorts/{i}" for i in range(2)]
+    attempted = []
+
+    def fake_download(**kwargs):
+        url = kwargs["parsed"].canonical_url
+        attempted.append(url)
+        raise DownloadError(app._youtube_error_message(error))
+
+    monkeypatch.setattr(app, "_download_ytdlp_input", fake_download)
+    results = app._run_download_jobs(
+        prepared_inputs=[ParsedInput(url, url, url, provider_key="ytdlp") for url in urls],
+        browser_config=SimpleNamespace(),
+        output_dir=tmp_path,
+        timeout_secs=30,
+        max_concurrent=1,
+        max_concurrent_per_site=1,
+        start_interval_secs=0,
+    )
+
+    assert attempted == (urls[:1] if skips_remaining else urls)
+    assert results[1].error.startswith("已跳过") == skips_remaining
 
 
 def test_youtube_403_error_message_does_not_claim_cookie_required():
