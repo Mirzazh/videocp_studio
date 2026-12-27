@@ -35,6 +35,8 @@
     "strip_tags_mentions": true,
     "title_exclusions": "凤凰解说王者荣耀",
     "translate_title_zh_cn": false,
+    "retry_count": 3,
+    "retry_interval_seconds": 60,
     "delete_after_publish": true
   },
   "sources": [

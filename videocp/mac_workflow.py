@@ -22,7 +22,6 @@ from videocp.publisher import (
     check_tencent_login_status,
     get_tencent_account_identity,
     is_login_state_publish_error,
-    is_retryable_publish_error,
     prepare_video_for_channel,
     publish_to_channel,
 )
@@ -492,7 +491,9 @@ def run_publish_from_app_config(app_config_path: Path) -> list[dict[str, Any]]:
     title_exclusions = _parse_title_exclusions(publish_raw.get("title_exclusions"))
     translate_title_zh_cn = _as_bool(publish_raw.get("translate_title_zh_cn"), False)
     delete_after_publish = _as_bool(publish_raw.get("delete_after_publish"), True)
-    retry_count = max(0, min(5, int(publish_raw.get("retry_count") or 2)))
+    configured_retries = publish_raw.get("retry_count")
+    retry_count = max(0, min(20, int(configured_retries if configured_retries is not None else 3)))
+    retry_interval = max(1, min(86400, int(publish_raw.get("retry_interval_seconds") or 60)))
     account_id = str(publish_raw.get("account_id") or "").strip()
     account_name = str(publish_raw.get("account_name") or "").strip()
     account_nickname = str(publish_raw.get("account_nickname") or "").strip()
@@ -587,45 +588,40 @@ def run_publish_from_app_config(app_config_path: Path) -> list[dict[str, Any]]:
         }
         title = _remove_title_exclusions(_format_template(title_template, values), title_exclusions)
         content = _format_template(content_template, values)
+        upload_video_path = None
+        remove_upload_copy = False
         try:
-            upload_video_path, remove_upload_copy = prepare_video_for_channel(video_path)
-        except Exception as exc:
-            result = PublishResult(success=False, error=str(exc))
-            upload_video_path = video_path
-            remove_upload_copy = False
-        else:
-            result = None
-        try:
-            if result is None:
-                for attempt in range(retry_count + 1):
-                    try:
-                        result = publish_to_channel(
-                            skill_dir=skill_dir,
-                            video_path=upload_video_path,
-                            guild_id=guild_id,
-                            channel_id=channel_id,
-                            title=title,
-                            content=content,
-                            feed_type=feed_type,
-                            timeout_secs=max(300, min(3600, int(upload_video_path.stat().st_size / 1024 ** 2 * 2))),
-                        )
-                    except Exception as exc:
-                        result = PublishResult(success=False, error=str(exc))
-                    if result.success or not is_retryable_publish_error(result.error):
-                        break
-                    if attempt < retry_count:
-                        log_warn(
-                            "publish.retry",
-                            content_id=content_id,
-                            attempt=attempt + 1,
-                            max_attempts=retry_count + 1,
-                            error=result.error,
-                        )
-                        if is_login_state_publish_error(result.error):
-                            status = check_tencent_login_status()
-                            if not status.success:
-                                log_warn("publish.login_status_check_failed", content_id=content_id, error=status.error)
-                        time.sleep(min(2 ** attempt, 8))
+            for attempt in range(retry_count + 1):
+                try:
+                    if upload_video_path is None:
+                        upload_video_path, remove_upload_copy = prepare_video_for_channel(video_path)
+                    result = publish_to_channel(
+                        skill_dir=skill_dir,
+                        video_path=upload_video_path,
+                        guild_id=guild_id,
+                        channel_id=channel_id,
+                        title=title,
+                        content=content,
+                        feed_type=feed_type,
+                        timeout_secs=max(300, min(3600, int(upload_video_path.stat().st_size / 1024 ** 2 * 2))),
+                    )
+                except Exception as exc:
+                    result = PublishResult(success=False, error=str(exc))
+                if result.success or attempt == retry_count:
+                    break
+                log_warn(
+                    "publish.retry",
+                    content_id=content_id,
+                    retry=attempt + 1,
+                    max_retries=retry_count,
+                    wait_seconds=retry_interval,
+                    error=result.error,
+                )
+                time.sleep(retry_interval)
+                if is_login_state_publish_error(result.error):
+                    status = check_tencent_login_status()
+                    if not status.success:
+                        log_warn("publish.login_status_check_failed", content_id=content_id, error=status.error)
         finally:
             if remove_upload_copy:
                 upload_video_path.unlink(missing_ok=True)
@@ -637,6 +633,7 @@ def run_publish_from_app_config(app_config_path: Path) -> list[dict[str, Any]]:
                 error="发布后未返回分享链接，已按失败处理，请稍后重新发布。",
             )
         if not result.success:
+            result.error = f"已重试 {attempt} 次，停止本次发布。{result.error}"
             failed_entry = SyncHistoryEntry(
                 task_name=task_name,
                 content_id=content_id,
@@ -656,7 +653,7 @@ def run_publish_from_app_config(app_config_path: Path) -> list[dict[str, Any]]:
             payload.append(
                 WorkflowResult(ok=False, action="failed", path=str(video_path), content_id=content_id, title=title, error=result.error).to_dict()
             )
-            continue
+            break
         success_entry = SyncHistoryEntry(
             task_name=task_name,
             content_id=content_id,

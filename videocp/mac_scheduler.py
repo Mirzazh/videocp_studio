@@ -57,7 +57,8 @@ DEFAULT_APP_CONFIG = {
         "strip_tags_mentions": True,
         "title_exclusions": "",
         "delete_after_publish": True,
-        "retry_count": 2,
+        "retry_count": 3,
+        "retry_interval_seconds": 60,
     },
     "sources": [],
 }

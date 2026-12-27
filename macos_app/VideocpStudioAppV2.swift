@@ -4,7 +4,7 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
-private let appVersion = "1.1.8"
+private let appVersion = "1.1.9"
 private let appReleaseAPIURL = URL(string: "https://api.github.com/repos/Mirzazh/videocp_studio/releases/latest")!
 private let appReleasePageURL = URL(string: "https://github.com/Mirzazh/videocp_studio/releases/latest")!
 
@@ -220,11 +220,14 @@ struct PublishSettings: Codable {
     var translate_title_zh_cn: Bool = false
     var delete_after_publish: Bool = true
     var retry_video_path: String = ""
+    var retry_count: Int = 3
+    var retry_interval_seconds: Int = 60
 
     enum CodingKeys: String, CodingKey {
         case input_dir, input_dirs, selection_order, input_video, account_id, account_name, account_nickname, history_file, skill_dir, scope, guild_id, channel_id, feed_type, limit
         case title_template, content_template, strip_tags_mentions, title_exclusions, translate_title_zh_cn
         case delete_after_publish, retry_video_path
+        case retry_count, retry_interval_seconds
     }
 
     init() {}
@@ -252,6 +255,8 @@ struct PublishSettings: Codable {
         translate_title_zh_cn = try c.decodeIfPresent(Bool.self, forKey: .translate_title_zh_cn) ?? translate_title_zh_cn
         delete_after_publish = try c.decodeIfPresent(Bool.self, forKey: .delete_after_publish) ?? delete_after_publish
         retry_video_path = try c.decodeIfPresent(String.self, forKey: .retry_video_path) ?? retry_video_path
+        retry_count = min(20, max(0, try c.decodeIfPresent(Int.self, forKey: .retry_count) ?? retry_count))
+        retry_interval_seconds = min(86400, max(1, try c.decodeIfPresent(Int.self, forKey: .retry_interval_seconds) ?? retry_interval_seconds))
     }
 }
 
@@ -630,6 +635,7 @@ final class AppModel: ObservableObject {
     @Published var singleDownloadProgress = SingleDownloadProgress()
     @Published var noticeText: String = ""
     @Published var noticeIsError = false
+    private var noticeDismissal: DispatchWorkItem?
     @Published var publishHistory: [PublishHistoryEntry] = []
     @Published var youtubeCookieStatusText: String = ""
     @Published var schedulerNow = Date()
@@ -658,6 +664,8 @@ final class AppModel: ObservableObject {
     private var lastScheduledRuns: [String: Date] = [:]
     private var nextPublishDirectoryIndexes: [String: Int] = [:]
     private var publishProcesses: [String: Process] = [:]
+    private var publishingAccounts: [String: String] = [:]
+    private var pendingRetries: [PublishHistoryEntry] = []
     private var publishProcessOutputs: [String: String] = [:]
     private var historyRedownloadProcesses: [String: Process] = [:]
     private var historyRedownloadOutputs: [String: String] = [:]
@@ -819,16 +827,27 @@ final class AppModel: ObservableObject {
     }
 
     func reportIssue(_ message: String) {
-        noticeText = message
-        noticeIsError = true
+        showNotice(message, isError: true)
     }
 
     func reportInfo(_ message: String) {
+        showNotice(message, isError: false)
+    }
+
+    private func showNotice(_ message: String, isError: Bool) {
+        noticeDismissal?.cancel()
+        noticeIsError = isError
         noticeText = message
-        noticeIsError = false
+        let dismissal = DispatchWorkItem { [weak self] in
+            self?.dismissNotice()
+        }
+        noticeDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: dismissal)
     }
 
     func dismissNotice() {
+        noticeDismissal?.cancel()
+        noticeDismissal = nil
         noticeText = ""
     }
 
@@ -1617,7 +1636,11 @@ final class AppModel: ObservableObject {
     }
 
     private func runScheduledPublish(_ task: ScheduledPublishTask, directory: String, retryVideoPath: String = "") {
-        guard publishProcesses[task.id]?.isRunning != true else { return }
+        guard publishProcesses[task.id] == nil else { return }
+        guard !publishingAccounts.values.contains(task.account_id) else {
+            reportIssue("此账号正在发布或等待重试，请稍后再试")
+            return
+        }
         guard !task.account_id.isEmpty else {
             reportIssue("发布任务未选择频道账号")
             return
@@ -1633,11 +1656,13 @@ final class AppModel: ObservableObject {
                 extraEnvironment: try credentialEnvironment(for: task.account_id)
             )
             publishProcesses[task.id] = process
+            publishingAccounts[task.id] = task.account_id
             publishProcessOutputs[task.id] = ""
             streamScheduledPublish(process, taskID: task.id, snapshotURL: snapshotURL)
             try process.run()
         } catch {
             publishProcesses.removeValue(forKey: task.id)
+            publishingAccounts.removeValue(forKey: task.id)
             publishProcessOutputs.removeValue(forKey: task.id)
             reportIssue("定时发布启动失败：\(error.localizedDescription)")
         }
@@ -1659,63 +1684,50 @@ final class AppModel: ObservableObject {
             reportIssue("这条视频正在重新发布")
             return
         }
-        do {
-            let videoURL = URL(fileURLWithPath: expanded)
-            let directory = videoURL.deletingLastPathComponent().path
-            let recordedAccountID = (entry.account_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let retryAccountID = config.tencent_accounts.contains(where: { $0.id == recordedAccountID })
-                ? recordedAccountID
-                : config.publish.account_id
-            let task = ScheduledPublishTask(
-                id: retryID,
-                directories: [directory],
-                account_id: retryAccountID,
-                interval_minutes: 1,
-                order: "sequential",
-                scope: config.publish.scope,
-                guild_id: config.publish.guild_id,
-                channel_id: config.publish.channel_id,
-                feed_type: config.publish.feed_type,
-                limit: 1,
-                title_template: config.publish.title_template,
-                content_template: config.publish.content_template,
-                strip_tags_mentions: config.publish.strip_tags_mentions,
-                title_exclusions: config.publish.title_exclusions,
-                translate_title_zh_cn: config.publish.translate_title_zh_cn,
-                delete_after_publish: config.publish.delete_after_publish
-            )
-            let snapshotURL = try writeScheduledPublishSnapshot(task, directory: directory, retryVideoPath: expanded)
-            guard config.tencent_accounts.contains(where: { $0.id == task.account_id }) else {
-                reportIssue("请先选择一个已验证的频道账号")
-                return
-            }
-            let process = makeProcess(
-                arguments: ["app-publish", "--app-config", snapshotURL.path],
-                extraEnvironment: try credentialEnvironment(for: task.account_id)
-            )
-            publishProcesses[retryID] = process
-            publishProcessOutputs[retryID] = ""
-            appendLog("重新发布失败视频: \(expanded)")
-            streamScheduledPublish(process, taskID: retryID, snapshotURL: snapshotURL)
-            try process.run()
-            reportInfo("已开始重新发布")
-        } catch {
-            publishProcesses.removeValue(forKey: retryID)
-            publishProcessOutputs.removeValue(forKey: retryID)
-            reportIssue("重新发布启动失败：\(error.localizedDescription)")
-        }
+        let videoURL = URL(fileURLWithPath: expanded)
+        let directory = videoURL.deletingLastPathComponent().path
+        let recordedAccountID = (entry.account_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let retryAccountID = config.tencent_accounts.contains(where: { $0.id == recordedAccountID })
+            ? recordedAccountID
+            : config.publish.account_id
+        let task = ScheduledPublishTask(
+            id: retryID,
+            directories: [directory],
+            account_id: retryAccountID,
+            interval_minutes: 1,
+            order: "sequential",
+            scope: config.publish.scope,
+            guild_id: config.publish.guild_id,
+            channel_id: config.publish.channel_id,
+            feed_type: config.publish.feed_type,
+            limit: 1,
+            title_template: config.publish.title_template,
+            content_template: config.publish.content_template,
+            strip_tags_mentions: config.publish.strip_tags_mentions,
+            title_exclusions: config.publish.title_exclusions,
+            translate_title_zh_cn: config.publish.translate_title_zh_cn,
+            delete_after_publish: config.publish.delete_after_publish
+        )
+        appendLog("重新发布失败视频: \(expanded)")
+        runScheduledPublish(task, directory: directory, retryVideoPath: expanded)
     }
 
     func retryFailedPublishes(_ entries: [PublishHistoryEntry]) {
-        let candidates = entries.filter { canRetryPublish($0) && !isRetryPublishRunning($0) }
+        guard pendingRetries.isEmpty, !publishProcesses.keys.contains(where: { $0.hasPrefix("retry-") }) else {
+            reportIssue("正在重新发布，请等待当前任务完成")
+            return
+        }
+        var seen = Set<String>()
+        let candidates = entries.filter {
+            canRetryPublish($0) && seen.insert("\($0.account_id ?? ""):\($0.content_id)").inserted
+        }
         guard !candidates.isEmpty else {
             reportIssue("没有可重新发布的失败视频")
             return
         }
-        for entry in candidates {
-            retryPublish(entry)
-        }
-        reportInfo("已开始重新发布 \(candidates.count) 条失败视频")
+        pendingRetries = Array(candidates.dropFirst())
+        retryPublish(candidates[0])
+        if !isRetryPublishRunning(candidates[0]) { pendingRetries.removeAll() }
     }
 
     func canRetryPublish(_ entry: PublishHistoryEntry) -> Bool {
@@ -1754,6 +1766,7 @@ final class AppModel: ObservableObject {
         }
         for task in config.automation.publish_tasks where
             task.enabled
+                && !publishingAccounts.values.contains(task.account_id)
                 && publishProcesses[task.id]?.isRunning != true
                 && isInsideActiveWindow(start: task.active_start, end: task.active_end)
                 && (forceTaskID == task.id || isDue(lastScheduledRuns[task.id], minutes: task.interval_minutes)) {
@@ -2366,11 +2379,17 @@ final class AppModel: ObservableObject {
                 try? FileManager.default.removeItem(at: snapshotURL)
                 let output = self.publishProcessOutputs.removeValue(forKey: taskID) ?? ""
                 self.publishProcesses.removeValue(forKey: taskID)
-                self.appendLog("定时发布结束，退出码 \(proc.terminationStatus)")
-                if proc.terminationStatus != 0 {
-                    self.reportIssue("定时发布失败：\(self.friendlyFailure(from: output))")
-                }
+                self.publishingAccounts.removeValue(forKey: taskID)
+                self.appendLog("发布结束，退出码 \(proc.terminationStatus)")
                 self.loadPublishHistory()
+                if proc.terminationStatus != 0 {
+                    if taskID.hasPrefix("retry-") { self.pendingRetries.removeAll() }
+                    self.reportIssue("发布失败：\(self.friendlyFailure(from: output))")
+                } else if taskID.hasPrefix("retry-"), !self.pendingRetries.isEmpty {
+                    let next = self.pendingRetries.removeFirst()
+                    self.retryPublish(next)
+                    if !self.isRetryPublishRunning(next) { self.pendingRetries.removeAll() }
+                }
             }
         }
     }
@@ -4021,6 +4040,26 @@ struct ContentView: View {
                     }
                 }
                 if model.tencentStatusOK || !model.config.tencent_accounts.isEmpty || publishMode == .history {
+                    panel {
+                        HStack(spacing: 16) {
+                            Label("发布重试", systemImage: "arrow.clockwise")
+                                .font(.headline)
+                            Stepper("最多 \(model.config.publish.retry_count) 次", value: $model.config.publish.retry_count, in: 0...20)
+                                .help("设为 0 关闭自动重试")
+                            Text("间隔")
+                            TextField("秒", value: $model.config.publish.retry_interval_seconds, format: .number.grouping(.never))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 80)
+                                .onChange(of: model.config.publish.retry_interval_seconds) { _, seconds in
+                                    model.config.publish.retry_interval_seconds = min(86400, max(1, seconds))
+                                }
+                            Text("秒")
+                            Spacer()
+                        }
+                        Text("所有发布任务共用 · 0 次关闭重试 · 重试耗尽后停止本次发布")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     switch publishMode {
                     case .single:
                         singlePublishPanel
@@ -4135,14 +4174,11 @@ struct ContentView: View {
                     Spacer()
                 }
                 if model.config.publish.translate_title_zh_cn {
-                    Text("发布前自动识别原语言并翻译标题，优先使用 Edge 翻译并自动回退；翻译失败时不会发布或删除视频。")
+                    Text("已有中文标题直接使用。翻译失败时保留原标题继续发布。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Text("例如填写“凤凰解说王者荣耀”，标题末尾的“【凤凰解说王者荣耀】”会连同空括号一起移除。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("发布失败时会自动重试 2 次。最终仍失败的视频会保留在原目录，并记录为失败，不会进入已发布去重。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

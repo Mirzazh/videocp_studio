@@ -1,4 +1,5 @@
 import json
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -945,6 +946,62 @@ def test_publish_removes_already_sent_video_when_delete_enabled(tmp_path: Path):
     assert result[0]["action"] == "skipped_deleted"
     assert not video.exists()
     assert not video.with_suffix(".json").exists()
+
+
+@pytest.mark.parametrize("error", ["发帖失败（错误码：153）", "网络超时", "文件过大"])
+@pytest.mark.parametrize(("settings", "waits"), [
+    ({}, [60, 60, 60]),
+    ({"retry_count": 1, "retry_interval_seconds": 15}, [15]),
+    ({"retry_count": 0}, []),
+])
+def test_failure_stops_batch_after_configured_retries(tmp_path: Path, monkeypatch, settings, waits, error):
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    for name in ("first.mp4", "second.mp4"):
+        (downloads / name).write_bytes(b"video")
+    config_path = tmp_path / "mac-app.json"
+    config_path.write_text(json.dumps({"publish": {"limit": 2, **settings}}))
+    attempts = []
+    delays = []
+
+    def failed(**kwargs):
+        attempts.append(kwargs["video_path"])
+        return PublishResult(success=False, error=error)
+
+    monkeypatch.setattr("videocp.mac_workflow.publish_to_channel", failed)
+    monkeypatch.setattr("videocp.mac_workflow.time.sleep", delays.append)
+    results = run_publish_from_app_config(config_path)
+    assert len(attempts) == len(waits) + 1
+    assert len(set(attempts)) == 1
+    assert delays == waits
+    assert len(results) == 1 and not results[0]["ok"]
+    assert len(list(downloads.glob("*.mp4"))) == 2
+    history = json.loads((tmp_path / "publish_history_mac.json").read_text())
+    assert [entry["status"] for entry in history["entries"]] == ["failed"]
+
+
+def test_publish_retries_preparation_failure(tmp_path: Path, monkeypatch):
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    video = downloads / "demo.mp4"
+    video.write_bytes(b"video")
+    config = tmp_path / "mac-app.json"
+    config.write_text(json.dumps({"publish": {"retry_count": 1, "retry_interval_seconds": 5}}))
+    waits = []
+
+    def prepare(path):
+        if not waits:
+            raise OSError("temporary failure")
+        return path, False
+
+    monkeypatch.setattr("videocp.mac_workflow.prepare_video_for_channel", prepare)
+    monkeypatch.setattr("videocp.mac_workflow.time.sleep", waits.append)
+    monkeypatch.setattr(
+        "videocp.mac_workflow.publish_to_channel",
+        lambda **kwargs: PublishResult(success=True, share_url="https://pd.qq.com/demo"),
+    )
+    assert run_publish_from_app_config(config)[0]["ok"]
+    assert waits == [5]
 
 
 def test_publish_retries_then_records_success(tmp_path: Path, monkeypatch):
